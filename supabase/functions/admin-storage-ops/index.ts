@@ -7,6 +7,7 @@ import {
   validateLabelMatchScan,
   parseBoxIdFromBinScan,
 } from "../_shared/scanMatch.ts";
+import { isStarterKitOutboundBox } from "../_shared/warehouseStarterKit.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -520,15 +521,36 @@ serve(async (req) => {
         .in("id", shipBoxIds);
       if (kitErr) return jsonResponse({ error: kitErr.message }, 500);
 
-      const isStarterOutboundFulfillment = (status: unknown) => {
-        const f = String(status || "");
-        return f === "paid_waiting_to_ship_bin" || f === "label_created";
-      };
+      const { data: asnRows, error: asnListErr } = await supabase
+        .from("bin_storage_assignments")
+        .select("box_id, status")
+        .in("box_id", shipBoxIds)
+        .eq("is_current", true);
+      if (asnListErr) return jsonResponse({ error: asnListErr.message }, 500);
+
+      const assignmentStatusByBoxId = Object.fromEntries(
+        (asnRows || []).map((r: { box_id: string; status?: string | null }) => [
+          String(r.box_id),
+          String(r.status || ""),
+        ]),
+      );
+
+      const fulfillmentByBoxId = Object.fromEntries(
+        (kitBoxes || []).map((b: { id: string; fulfillment_status?: string | null }) => [
+          String(b.id),
+          String(b.fulfillment_status || ""),
+        ]),
+      );
 
       const allStarterOutbound =
-        (kitBoxes?.length || 0) > 0 &&
         shipRow.shipment_direction === "to_customer" &&
-        (kitBoxes || []).every((b) => isStarterOutboundFulfillment(b.fulfillment_status));
+        shipBoxIds.length > 0 &&
+        shipBoxIds.every((bid) =>
+          isStarterKitOutboundBox(
+            fulfillmentByBoxId[bid],
+            assignmentStatusByBoxId[bid] || "",
+          ),
+        );
 
       if (!allStarterOutbound) {
         return await singleBoxVerify(shipRow);

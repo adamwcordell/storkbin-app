@@ -16,15 +16,6 @@ const jsonResponse = (body: Record<string, unknown>, status = 200) =>
     headers: { ...corsHeaders, "Content-Type": "application/json" },
   });
 
-function chunkArray<T>(items: T[], size: number): T[][] {
-  const out: T[][] = [];
-  const n = Math.max(1, size);
-  for (let i = 0; i < items.length; i += n) {
-    out.push(items.slice(i, i + n));
-  }
-  return out;
-}
-
 serve(async (req) => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: corsHeaders });
   if (req.method !== "POST") return jsonResponse({ error: "Method not allowed" }, 405);
@@ -97,9 +88,7 @@ serve(async (req) => {
         if (hasOutbound) continue;
       }
 
-      const planBinCount = Math.max(1, Math.floor(Number(groupBoxes[0]?.plan_bin_count) || 1));
-      const configuredStack = Math.max(1, Number(groupBoxes[0]?.plan_initial_stack_size) || 1);
-      const stackSize = Math.max(planBinCount, configuredStack);
+      // Always one outbound shipment for the whole kit (2-bin and 4-bin = single label).
       let shippingAddress = groupBoxes[0]?.requested_shipping_address as Record<string, unknown> | null;
       if (!shippingAddress || !String(shippingAddress.address_line1 || "").trim()) {
         const { data: profile } = await supabase
@@ -123,54 +112,50 @@ serve(async (req) => {
         continue;
       }
 
-      const stacks = chunkArray(groupBoxes, stackSize);
       const now = new Date().toISOString();
+      const firstBox = groupBoxes[0];
+      const shipAddr = attachStarterEmptyBinPackageMeta(
+        shippingAddress as Record<string, unknown>,
+        groupBoxes.length,
+      );
+      const { data: createdShipment, error: shipmentError } = await supabase
+        .from("shipments")
+        .insert([
+          {
+            box_id: firstBox.id,
+            user_id: userId,
+            shipping_address: shipAddr,
+            shipping_estimate: DEFAULT_SHIPPING_COST,
+            shipping_cost: DEFAULT_SHIPPING_COST,
+            shipment_direction: "to_customer",
+            shipping_status: "paid",
+            charge_status: "paid",
+            charge_attempted_at: now,
+            charge_failure_reason: null,
+            label_status: "needed",
+          },
+        ])
+        .select("*")
+        .single();
 
-      for (const stack of stacks) {
-        const firstBox = stack[0];
-        const shipAddr = attachStarterEmptyBinPackageMeta(
-          shippingAddress as Record<string, unknown>,
-          stack.length,
-        );
-        const { data: createdShipment, error: shipmentError } = await supabase
-          .from("shipments")
-          .insert([
-            {
-              box_id: firstBox.id,
-              user_id: userId,
-              shipping_address: shipAddr,
-              shipping_estimate: DEFAULT_SHIPPING_COST,
-              shipping_cost: DEFAULT_SHIPPING_COST,
-              shipment_direction: "to_customer",
-              shipping_status: "paid",
-              charge_status: "paid",
-              charge_attempted_at: now,
-              charge_failure_reason: null,
-              label_status: "needed",
-            },
-          ])
-          .select("*")
-          .single();
-
-        if (shipmentError) {
-          console.error("ensure-starter-shipments insert shipment", shipmentError);
-          continue;
-        }
-
-        const shipmentBoxRows = stack.map((box: { id: string }, index: number) => ({
-          shipment_id: createdShipment.id,
-          box_id: box.id,
-          user_id: userId,
-          stack_position: index + 1,
-        }));
-
-        const { error: shipmentBoxesError } = await supabase.from("shipment_boxes").insert(shipmentBoxRows);
-        if (shipmentBoxesError) {
-          console.error("ensure-starter-shipments shipment_boxes", shipmentBoxesError);
-          continue;
-        }
-        createdShipments += 1;
+      if (shipmentError) {
+        console.error("ensure-starter-shipments insert shipment", shipmentError);
+        continue;
       }
+
+      const shipmentBoxRows = groupBoxes.map((box: { id: string }, index: number) => ({
+        shipment_id: createdShipment.id,
+        box_id: box.id,
+        user_id: userId,
+        stack_position: index + 1,
+      }));
+
+      const { error: shipmentBoxesError } = await supabase.from("shipment_boxes").insert(shipmentBoxRows);
+      if (shipmentBoxesError) {
+        console.error("ensure-starter-shipments shipment_boxes", shipmentBoxesError);
+        continue;
+      }
+      createdShipments += 1;
     }
 
     return jsonResponse({ ok: true, createdShipments });

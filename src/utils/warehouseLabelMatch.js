@@ -23,6 +23,64 @@ export async function fetchShipmentKitBoxIds(shipmentId) {
   return [...new Set((data || []).map((row) => String(row.box_id)).filter(Boolean))];
 }
 
+/**
+ * For multi-bin kits, admin_ops_bins.latest_shipment_id can point at a different
+ * shipment than the one that received Create Carrier Label. Prefer the outbound
+ * shipment that already has tracking / label_created and links this box.
+ */
+export async function resolveOutboundShipmentForLabelMatch(boxId, preferredShipmentId = "") {
+  const bid = String(boxId || "").trim();
+  const preferred = String(preferredShipmentId || "").trim();
+  if (!bid) {
+    return { shipmentId: preferred, trackingNumber: "", kitBoxIds: preferred ? [] : [] };
+  }
+
+  const { data: links, error: linkErr } = await supabase
+    .from("shipment_boxes")
+    .select("shipment_id")
+    .eq("box_id", bid);
+  if (linkErr) throw new Error(linkErr.message);
+
+  const shipmentIds = [
+    ...new Set(
+      [preferred, ...(links || []).map((r) => String(r.shipment_id || "").trim())].filter(Boolean),
+    ),
+  ];
+
+  if (!shipmentIds.length) {
+    return { shipmentId: preferred, trackingNumber: "", kitBoxIds: [] };
+  }
+
+  const { data: ships, error: shipErr } = await supabase
+    .from("shipments")
+    .select("id, tracking_number, shipping_status, label_status, shipping_address, shipment_direction")
+    .in("id", shipmentIds)
+    .eq("shipment_direction", "to_customer");
+  if (shipErr) throw new Error(shipErr.message);
+
+  const score = (ship) => {
+    const tracking = String(ship?.tracking_number || "").trim();
+    const status = String(ship?.shipping_status || "");
+    const label = String(ship?.label_status || "");
+    let s = 0;
+    if (tracking) s += 100;
+    if (status === "label_created") s += 40;
+    if (label === "created") s += 20;
+    if (preferred && String(ship.id) === preferred) s += 5;
+    return s;
+  };
+
+  const ranked = [...(ships || [])].sort((a, b) => score(b) - score(a));
+  const best = ranked[0] || null;
+  const shipmentId = String(best?.id || preferred || "").trim();
+  const addr = best?.shipping_address || {};
+  const metaTracking = String(addr.storkbin_label_match_tracking || "").trim();
+  const trackingNumber = String(best?.tracking_number || metaTracking || "").trim();
+  const kitBoxIds = shipmentId ? await fetchShipmentKitBoxIds(shipmentId) : [];
+
+  return { shipmentId, trackingNumber, kitBoxIds };
+}
+
 function sortBoxIdsByLabel(a, b, metaById) {
   const la = String(metaById[a]?.boxNumber || metaById[a]?.boxId || a);
   const lb = String(metaById[b]?.boxNumber || metaById[b]?.boxId || b);
@@ -43,11 +101,23 @@ export async function runWarehouseLabelMatch({
   displayMetaByBoxId = null,
 }) {
   const boxId = String(box.id || "").trim();
-  const shipmentId = String(box.latest_shipment_id || "").trim();
   const starterFlow = isStarterKitShipmentRow(box, assignment);
 
+  let shipmentId = String(box.latest_shipment_id || "").trim();
+  let expectedTracking = String(box.latest_tracking_number || "").trim();
   let kitIds = Array.isArray(kitBoxIds) && kitBoxIds.length ? [...kitBoxIds] : [boxId];
-  if (starterFlow && shipmentId && (!kitBoxIds || kitBoxIds.length === 0)) {
+
+  if (starterFlow) {
+    const resolved = await resolveOutboundShipmentForLabelMatch(boxId, shipmentId);
+    if (resolved.shipmentId) shipmentId = resolved.shipmentId;
+    if (resolved.trackingNumber) expectedTracking = resolved.trackingNumber;
+    if (resolved.kitBoxIds.length) {
+      kitIds = resolved.kitBoxIds;
+    } else if (shipmentId && (!kitBoxIds || kitBoxIds.length === 0)) {
+      kitIds = await fetchShipmentKitBoxIds(shipmentId);
+      if (!kitIds.length) kitIds = [boxId];
+    }
+  } else if (shipmentId && (!kitBoxIds || kitBoxIds.length === 0)) {
     kitIds = await fetchShipmentKitBoxIds(shipmentId);
     if (!kitIds.length) kitIds = [boxId];
   }
@@ -113,7 +183,6 @@ export async function runWarehouseLabelMatch({
     }
   }
 
-  const expectedTracking = String(box.latest_tracking_number || "").trim();
   if (!expectedTracking) {
     throw new Error("No tracking number on this shipment yet. Purchase and print the carrier label from Admin first.");
   }

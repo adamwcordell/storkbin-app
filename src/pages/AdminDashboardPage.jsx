@@ -35,6 +35,7 @@ import {
   validateLabelMatchScan,
   parseBoxIdFromBinScan,
 } from "../utils/scanMatch";
+import { resolveOutboundShipmentForLabelMatch } from "../utils/warehouseLabelMatch";
 import {
   isStagingShippingSimulatorAllowed,
   resolveShipmentLabelPrintPath,
@@ -403,9 +404,14 @@ function AdminDashboardPage({ appData }) {
 
       const groupMap = {};
       for (const row of mergedAdminTable) {
-        if (row.checkout_status !== "paid" || row.fulfillment_status !== "paid_waiting_to_ship_bin") {
-          continue;
-        }
+        if (row.checkout_status !== "paid") continue;
+        const fulfillment = String(row.fulfillment_status || "");
+        const isStarterOutbound =
+          fulfillment === "paid_waiting_to_ship_bin" ||
+          (fulfillment === "label_created" &&
+            row.latest_shipment_direction === "to_customer" &&
+            Boolean(row.latest_shipment_id));
+        if (!isStarterOutbound) continue;
         const gid = String(row.subscription_group_id || "").trim();
         const bid = rowBoxId(row);
         if (!gid || !bid) continue;
@@ -1073,31 +1079,52 @@ function AdminDashboardPage({ appData }) {
   ).length;
 
   const getShipmentFromRow = (row) => {
+    const rowShipmentId = String(row.latest_shipment_id || "").trim();
     const shipmentId = isStarterKitShipmentRow(row, getRowAssignment(row))
-      ? resolveStarterKitShipmentId(row)
-      : String(row.latest_shipment_id || "");
+      ? resolveStarterKitShipmentId(row) || rowShipmentId
+      : rowShipmentId;
     if (!shipmentId) return null;
 
     const loadedShipment = appData.shipments.find((shipment) => shipment.id === shipmentId);
+    // When kit resolve picks a different shipment than admin_ops_bins.latest_*,
+    // prefer fields from the resolved shipment (the one Create Carrier Label used).
+    const useLoadedFirst = Boolean(loadedShipment) && shipmentId !== rowShipmentId;
 
     return {
       id: shipmentId,
       box_id: getCanonicalBoxId(row),
       user_id: row.user_id,
-      shipment_direction: row.latest_shipment_direction || loadedShipment?.shipment_direction,
-      shipping_status: row.latest_shipping_status || loadedShipment?.shipping_status,
-      charge_status: row.latest_charge_status || loadedShipment?.charge_status,
-      label_status: row.latest_label_status || loadedShipment?.label_status,
-      label_failure_reason:
-        row.latest_label_failure_reason || loadedShipment?.label_failure_reason || null,
-      tracking_number: row.latest_tracking_number || loadedShipment?.tracking_number,
-      tracking_url: row.latest_tracking_url || loadedShipment?.tracking_url,
-      label_url: row.latest_label_url || loadedShipment?.label_url,
+      shipment_direction: useLoadedFirst
+        ? loadedShipment?.shipment_direction || row.latest_shipment_direction
+        : row.latest_shipment_direction || loadedShipment?.shipment_direction,
+      shipping_status: useLoadedFirst
+        ? loadedShipment?.shipping_status || row.latest_shipping_status
+        : row.latest_shipping_status || loadedShipment?.shipping_status,
+      charge_status: useLoadedFirst
+        ? loadedShipment?.charge_status || row.latest_charge_status
+        : row.latest_charge_status || loadedShipment?.charge_status,
+      label_status: useLoadedFirst
+        ? loadedShipment?.label_status || row.latest_label_status
+        : row.latest_label_status || loadedShipment?.label_status,
+      label_failure_reason: useLoadedFirst
+        ? loadedShipment?.label_failure_reason || row.latest_label_failure_reason || null
+        : row.latest_label_failure_reason || loadedShipment?.label_failure_reason || null,
+      tracking_number: useLoadedFirst
+        ? loadedShipment?.tracking_number || row.latest_tracking_number
+        : loadedShipment?.tracking_number || row.latest_tracking_number,
+      tracking_url: useLoadedFirst
+        ? loadedShipment?.tracking_url || row.latest_tracking_url
+        : loadedShipment?.tracking_url || row.latest_tracking_url,
+      label_url: useLoadedFirst
+        ? loadedShipment?.label_url || row.latest_label_url
+        : loadedShipment?.label_url || row.latest_label_url,
       shipping_cost:
+        (useLoadedFirst ? loadedShipment?.shipping_cost : null) ||
         row.latest_shipping_cost ||
         loadedShipment?.shipping_cost ||
         loadedShipment?.shipping_estimate,
       shipping_estimate:
+        (useLoadedFirst ? loadedShipment?.shipping_estimate || loadedShipment?.shipping_cost : null) ||
         row.latest_shipping_cost ||
         loadedShipment?.shipping_cost ||
         loadedShipment?.shipping_estimate,
@@ -2450,7 +2477,7 @@ function AdminDashboardPage({ appData }) {
                             onClick={async () => {
                               try {
                                 const starterFlow = isStarterKitShipmentRow(row, assignment);
-                                const kitIds = starterFlow
+                                let kitIds = starterFlow
                                   ? [...getResolvedKitBoxIds(row)].sort((a, b) => {
                                       const la =
                                         operationalRows.find((x) => getCanonicalBoxId(x) === a)?.box_number || a;
@@ -2460,6 +2487,41 @@ function AdminDashboardPage({ appData }) {
                                     })
                                   : [rowId];
                                 const binQrByBoxId = {};
+
+                                // Same shipment resolution as Create Carrier Label — do not use
+                                // row.latest_* alone (2-bin kits can point at a different shipment).
+                                const kitShipment = getShipmentFromRow(row);
+                                let matchShipmentId = String(
+                                  kitShipment?.id || row.latest_shipment_id || "",
+                                ).trim();
+                                let expectedTracking = String(
+                                  kitShipment?.tracking_number || row.latest_tracking_number || "",
+                                ).trim();
+                                if (starterFlow && rowId) {
+                                  try {
+                                    const resolved = await resolveOutboundShipmentForLabelMatch(
+                                      rowId,
+                                      matchShipmentId,
+                                    );
+                                    if (resolved.shipmentId) matchShipmentId = resolved.shipmentId;
+                                    if (resolved.trackingNumber) expectedTracking = resolved.trackingNumber;
+                                    if (resolved.kitBoxIds.length > kitIds.length) {
+                                      kitIds = [...resolved.kitBoxIds].sort((a, b) => {
+                                        const la =
+                                          operationalRows.find((x) => getCanonicalBoxId(x) === a)?.box_number ||
+                                          a;
+                                        const lb =
+                                          operationalRows.find((x) => getCanonicalBoxId(x) === b)?.box_number ||
+                                          b;
+                                        return String(la).localeCompare(String(lb), undefined, {
+                                          numeric: true,
+                                        });
+                                      });
+                                    }
+                                  } catch (resolveErr) {
+                                    console.warn("label match shipment resolve", resolveErr);
+                                  }
+                                }
 
                                 if (starterFlow && !kitIds.length) {
                                   alert("Kit bin list is not loaded yet — click Refresh, then try again.");
@@ -2526,7 +2588,6 @@ function AdminDashboardPage({ appData }) {
                                   binQrScanSingle = String(scanned).trim();
                                 }
 
-                                const expectedTracking = String(row.latest_tracking_number || "").trim();
                                 if (!expectedTracking) {
                                   alert(
                                     "This shipment has no tracking number yet. Create or print the carrier label first, then match.",
@@ -2569,8 +2630,8 @@ function AdminDashboardPage({ appData }) {
                                 } else if (binQrByBoxId[rowId]) {
                                   verifyBody.binQrScan = binQrByBoxId[rowId];
                                 }
-                                if (row.latest_shipment_id) {
-                                  verifyBody.shipmentId = String(row.latest_shipment_id);
+                                if (matchShipmentId) {
+                                  verifyBody.shipmentId = matchShipmentId;
                                 }
                                 if (starterFlow && Object.keys(binQrByBoxId).length) {
                                   verifyBody.binQrByBoxId = binQrByBoxId;

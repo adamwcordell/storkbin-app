@@ -105,6 +105,7 @@ function App() {
   const shippingQuoteCacheRef = useRef({ sig: "", fetchedAt: 0, ok: false });
   /** Stores annual/monthly choice per initial purchase cart group for this browser session. */
   const pendingInitialPurchaseBillingRef = useRef({});
+  const createSubscriptionPlanInFlightRef = useRef(false);
   const SHIPPING_QUOTE_MIN_INTERVAL_MS = 5 * 60 * 1000;
   const [shippingQuoteNonce, setShippingQuoteNonce] = useState(0);
 
@@ -841,6 +842,10 @@ function App() {
       return;
     }
 
+    if (createSubscriptionPlanInFlightRef.current) {
+      return;
+    }
+
     if (options.preventDuplicateInitialCart === true && user?.id) {
       const alreadyInCart = boxes.some(
         (b) =>
@@ -854,34 +859,39 @@ function App() {
       }
     }
 
-    const subscriptionGroupId = `${user.id.slice(0, 8)}-${Date.now()}`;
-    const boxNumbers = getNextBoxNumbers(plan.binCount);
+    createSubscriptionPlanInFlightRef.current = true;
+    try {
+      const subscriptionGroupId = `${user.id.slice(0, 8)}-${Date.now()}`;
+      const boxNumbers = getNextBoxNumbers(plan.binCount);
 
-    const planSnapshot = createPlanSnapshotForBox(plan);
+      const planSnapshot = createPlanSnapshotForBox(plan);
 
-    const rows = boxNumbers.map((boxNumber, index) => ({
-      id: `${subscriptionGroupId}-${index + 1}`,
-      box_number: boxNumber,
-      user_id: user.id,
-      status: "stored",
-      checkout_status: "in_cart",
-      fulfillment_status: "pending",
-      price: plan.setupFee + plan.monthlyRate,
-      cart_type: "initial_purchase",
-      subscription_group_id: subscriptionGroupId,
-      ...planSnapshot,
-    }));
+      const rows = boxNumbers.map((boxNumber, index) => ({
+        id: `${subscriptionGroupId}-${index + 1}`,
+        box_number: boxNumber,
+        user_id: user.id,
+        status: "stored",
+        checkout_status: "in_cart",
+        fulfillment_status: "pending",
+        price: plan.setupFee + plan.monthlyRate,
+        cart_type: "initial_purchase",
+        subscription_group_id: subscriptionGroupId,
+        ...planSnapshot,
+      }));
 
-    const { error } = await supabase.from("boxes").insert(rows);
+      const { error } = await supabase.from("boxes").insert(rows);
 
-    if (error) {
-      alert(error.message);
-    } else {
-      pendingInitialPurchaseBillingRef.current[subscriptionGroupId] = billingCycle;
-      showCartToast(
-        `${plan.binCount} bin${plan.binCount === 1 ? "" : "s"} added to cart.`
-      );
-      loadBoxes(user);
+      if (error) {
+        alert(error.message);
+      } else {
+        pendingInitialPurchaseBillingRef.current[subscriptionGroupId] = billingCycle;
+        showCartToast(
+          `${plan.binCount} bin${plan.binCount === 1 ? "" : "s"} added to cart.`
+        );
+        loadBoxes(user);
+      }
+    } finally {
+      createSubscriptionPlanInFlightRef.current = false;
     }
   };
 

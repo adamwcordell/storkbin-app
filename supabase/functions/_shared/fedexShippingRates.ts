@@ -1,6 +1,7 @@
 import {
   FEDEX_DEVELOPER_SETUP_HINT,
   FEDEX_SANDBOX_COMPREHENSIVE_UNAVAILABLE_MESSAGE,
+  FEDEX_SANDBOX_RATE_UNAVAILABLE_MESSAGE,
 } from "./fedexApiHints.ts";
 import { createFedexRateDebugCollector, type FedexDebugCollector } from "./fedexRateDebugExport.ts";
 import { isFedexRateDebugEnabled, isFedexSandboxEnv, resolveFedexRatingAccountCandidates } from "./fedexAuth.ts";
@@ -204,9 +205,44 @@ const isFedexTransientOrUnavailable = (httpStatus: number, payload: Record<strin
   return false;
 };
 
-const stripComprehensiveOnlyFields = (body: Record<string, unknown>): Record<string, unknown> => {
-  const { carrierCodes: _c, ...rest } = body;
-  return rest;
+const toPostalOnlyFedexParty = (party: Record<string, unknown> | undefined) => {
+  if (!party || typeof party !== "object") return party;
+  const addr = party.address as Record<string, unknown> | undefined;
+  if (!addr || typeof addr !== "object") return party;
+  const postalCode = String(addr.postalCode || "").trim();
+  const countryCode = String(addr.countryCode || "US").trim() || "US";
+  const out: Record<string, unknown> = { postalCode, countryCode };
+  if (addr.residential === true) out.residential = true;
+  return { address: out };
+};
+
+/** Legacy `/rate/v1/rates/quotes` rejects Comprehensive-only fields and Ship-only blocks; keep `rateRequestControlParameters`. */
+const buildLegacyRateRequestBody = (body: Record<string, unknown>): Record<string, unknown> => {
+  const { carrierCodes: _c, ...topRest } = body;
+  const rs = topRest.requestedShipment;
+  if (!rs || typeof rs !== "object") return topRest;
+  const { shippingChargesPayment: _scp, ...rsRest } = rs as Record<string, unknown>;
+  return {
+    ...topRest,
+    requestedShipment: rsRest,
+  };
+};
+
+/** FedEx sandbox virtualization docs use postal-only shipper/recipient; full street blocks can fail legacy rating. */
+const buildSandboxPostalOnlyRateBody = (body: Record<string, unknown>): Record<string, unknown> => {
+  const legacy = buildLegacyRateRequestBody(body);
+  const rs = legacy.requestedShipment;
+  if (!rs || typeof rs !== "object") return legacy;
+  const shipper = (rs as Record<string, unknown>).shipper as Record<string, unknown> | undefined;
+  const recipient = (rs as Record<string, unknown>).recipient as Record<string, unknown> | undefined;
+  return {
+    ...legacy,
+    requestedShipment: {
+      ...(rs as Record<string, unknown>),
+      shipper: toPostalOnlyFedexParty(shipper),
+      recipient: toPostalOnlyFedexParty(recipient),
+    },
+  };
 };
 
 const FEDEX_RATE_DEBUG = isFedexRateDebugEnabled();
@@ -873,7 +909,7 @@ const postFedexRateQuote = async (
   const useLegacyOnlyOnSandbox = preferLegacyRatesOnSandbox();
 
   const addLegacyRateSteps = () => {
-    const legacyBody = stripComprehensiveOnlyFields(body);
+    const legacyBody = buildLegacyRateRequestBody(body);
     const hasAccount = bodyHasFedexAccountNumber(legacyBody);
 
     // Sandbox legacy Rates requires accountNumber — skip LIST-without-account (causes RATE.ACCOUNTNUMBER.REQUIRED).
@@ -883,6 +919,11 @@ const postFedexRateQuote = async (
           url: FEDEX_LEGACY_RATES_URL,
           body: legacyBody,
           label: `${attemptLabel}_legacy`,
+        });
+        steps.push({
+          url: FEDEX_LEGACY_RATES_URL,
+          body: buildSandboxPostalOnlyRateBody(body),
+          label: `${attemptLabel}_legacy_postal_only`,
         });
       }
       return;
@@ -905,15 +946,25 @@ const postFedexRateQuote = async (
     });
   };
 
-  if (!useLegacyOnlyOnSandbox && attemptLabel !== "list_no_account") {
-    steps.push({
-      url: FEDEX_COMPREHENSIVE_RATES_URL,
-      body,
-      label: `${attemptLabel}_comprehensive`,
-    });
-  }
-
-  if (FEDEX_ENABLE_STANDARD_RATES_API) {
+  if (attemptLabel !== "list_no_account") {
+    if (useLegacyOnlyOnSandbox) {
+      addLegacyRateSteps();
+      steps.push({
+        url: FEDEX_COMPREHENSIVE_RATES_URL,
+        body,
+        label: `${attemptLabel}_comprehensive`,
+      });
+    } else {
+      steps.push({
+        url: FEDEX_COMPREHENSIVE_RATES_URL,
+        body,
+        label: `${attemptLabel}_comprehensive`,
+      });
+      if (FEDEX_ENABLE_STANDARD_RATES_API) {
+        addLegacyRateSteps();
+      }
+    }
+  } else if (FEDEX_ENABLE_STANDARD_RATES_API) {
     addLegacyRateSteps();
   }
 
@@ -1226,9 +1277,17 @@ const getFedexQuote = async (input: ShippingQuoteInput): Promise<ShippingQuote> 
         endpointUrl.includes("/comprehensiverates/") &&
         looksLikeFedexOverload &&
         !isFedexAuthScopeOrCredentialError(status, payload);
+      const sandboxAllEndpointsUnavailable =
+        isFedexSandboxEnv() &&
+        looksLikeFedexOverload &&
+        !isFedexAuthScopeOrCredentialError(status, payload) &&
+        i + 1 >= attempts.length;
       captureTerminalRateFailure(attempt, status, payload, fedexTransactionId, endpointUrl);
       if (sandboxComprehensiveUnavailable) {
         throwFedexQuoteError(FEDEX_SANDBOX_COMPREHENSIVE_UNAVAILABLE_MESSAGE);
+      }
+      if (sandboxAllEndpointsUnavailable) {
+        throwFedexQuoteError(FEDEX_SANDBOX_RATE_UNAVAILABLE_MESSAGE);
       }
       const addrHint =
         looksLikeFedexOverload && !isFedexAuthScopeOrCredentialError(status, payload)

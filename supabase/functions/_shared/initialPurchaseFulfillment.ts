@@ -72,14 +72,6 @@ const getNextBoxNumbers = async (
   return numbers;
 };
 
-const chunkArray = <T>(items: T[], size: number) => {
-  const chunks: T[][] = [];
-  for (let i = 0; i < items.length; i += size) {
-    chunks.push(items.slice(i, i + size));
-  }
-  return chunks;
-};
-
 const reserveStorageBaysForBoxes = async ({
   supabase,
   boxIds,
@@ -495,12 +487,10 @@ export const fulfillInitialPurchaseCheckoutSessionCompletedCore = async ({
         continue;
       }
 
-      const { data: existingStarterShipments, error: existingStarterShipmentsError } = await supabase
-        .from("shipments")
-        .select("id")
-        .in("box_id", existingBoxIds)
-        .eq("shipment_direction", "to_customer")
-        .limit(1);
+      const { data: existingStarterLinks, error: existingStarterShipmentsError } = await supabase
+        .from("shipment_boxes")
+        .select("shipment_id, box_id")
+        .in("box_id", existingBoxIds);
 
       if (existingStarterShipmentsError) {
         return {
@@ -511,7 +501,53 @@ export const fulfillInitialPurchaseCheckoutSessionCompletedCore = async ({
         };
       }
 
-      if ((existingStarterShipments || []).length > 0) {
+      const linkedShipmentIds = [
+        ...new Set(
+          (existingStarterLinks || [])
+            .map((r: { shipment_id?: string | null }) => String(r.shipment_id || ""))
+            .filter(Boolean),
+        ),
+      ];
+
+      let hasOutboundStarterShipment = false;
+      if (linkedShipmentIds.length > 0) {
+        const { data: linkedShips, error: linkedShipsError } = await supabase
+          .from("shipments")
+          .select("id, shipment_direction")
+          .in("id", linkedShipmentIds);
+        if (linkedShipsError) {
+          return {
+            status: 500,
+            body: {
+              error: `Could not verify existing starter shipments: ${linkedShipsError.message}`,
+            },
+          };
+        }
+        hasOutboundStarterShipment = (linkedShips || []).some(
+          (s: { shipment_direction?: string | null }) => s.shipment_direction === "to_customer",
+        );
+      }
+
+      // Legacy rows may only set shipments.box_id (primary bin) without shipment_boxes yet.
+      if (!hasOutboundStarterShipment) {
+        const { data: legacyShips, error: legacyShipError } = await supabase
+          .from("shipments")
+          .select("id")
+          .in("box_id", existingBoxIds)
+          .eq("shipment_direction", "to_customer")
+          .limit(1);
+        if (legacyShipError) {
+          return {
+            status: 500,
+            body: {
+              error: `Could not verify existing starter shipments: ${legacyShipError.message}`,
+            },
+          };
+        }
+        hasOutboundStarterShipment = (legacyShips || []).length > 0;
+      }
+
+      if (hasOutboundStarterShipment) {
         if (cartSubscriptionGroupId) {
           await supabase
             .from("boxes")
@@ -690,68 +726,91 @@ export const fulfillInitialPurchaseCheckoutSessionCompletedCore = async ({
       }
     }
 
-    // Never chunk a plan's starter bins below its bin count (e.g. stack 3 + four_bins must not become 3+1 kits).
-    const configuredStack = Math.max(1, Number(plan.initialShipmentStackSize) || 1);
-    const stackSize = Math.max(plan.binCount, configuredStack);
-    const starterShipmentStacks = chunkArray(boxesForStarterShipments, stackSize);
+    // One FedEx label per starter kit: all bins in this subscription group on a single shipment.
+    if (boxesForStarterShipments.length === 0) {
+      continue;
+    }
+
+    // Skip if this kit already has an outbound starter shipment (webhook + finalize race).
+    {
+      const kitBoxIds = boxesForStarterShipments.map((b) => String(b.id));
+      const { data: kitLinks } = await supabase
+        .from("shipment_boxes")
+        .select("shipment_id")
+        .in("box_id", kitBoxIds);
+      const kitShipIds = [
+        ...new Set((kitLinks || []).map((r: { shipment_id: string }) => String(r.shipment_id))),
+      ];
+      if (kitShipIds.length > 0) {
+        const { data: kitShips } = await supabase
+          .from("shipments")
+          .select("id, shipment_direction")
+          .in("id", kitShipIds);
+        if ((kitShips || []).some((s: { shipment_direction: string }) => s.shipment_direction === "to_customer")) {
+          totalCreatedBoxes += boxesForStarterShipments.length;
+          totalCreatedSubscriptions += createdSubscriptions.length;
+          totalStorageAssignments += createdStorageAssignments.length;
+          continue;
+        }
+      }
+    }
 
     const paymentIntentIdForStarter = getStripeId(session?.payment_intent);
     const checkoutSessionIdForStarter = String(session?.id || "").trim();
 
-    for (const shipmentStack of starterShipmentStacks) {
-      const firstBox = shipmentStack[0];
+    const shipmentStack = boxesForStarterShipments;
+    const firstBox = shipmentStack[0];
 
-      const starterShipAddress = attachStarterEmptyBinPackageMeta(
-        shippingAddress as Record<string, unknown>,
-        shipmentStack.length,
-      );
+    const starterShipAddress = attachStarterEmptyBinPackageMeta(
+      shippingAddress as Record<string, unknown>,
+      shipmentStack.length,
+    );
 
-      const { data: createdShipment, error: shipmentError } = await supabase
-        .from("shipments")
-        .insert([
-          {
-            box_id: firstBox.id,
-            user_id: userId,
-            shipping_address: starterShipAddress,
-            shipping_estimate: DEFAULT_SHIPPING_COST,
-            shipping_cost: DEFAULT_SHIPPING_COST,
-            shipment_direction: "to_customer",
-            shipping_status: "paid",
-            charge_status: "paid",
-            charge_attempted_at: now.toISOString(),
-            charge_failure_reason: null,
-            label_status: "needed",
-            stripe_payment_intent_id: paymentIntentIdForStarter || null,
-            stripe_checkout_session_id: checkoutSessionIdForStarter || null,
-          },
-        ])
-        .select("*")
-        .single();
+    const { data: createdShipment, error: shipmentError } = await supabase
+      .from("shipments")
+      .insert([
+        {
+          box_id: firstBox.id,
+          user_id: userId,
+          shipping_address: starterShipAddress,
+          shipping_estimate: DEFAULT_SHIPPING_COST,
+          shipping_cost: DEFAULT_SHIPPING_COST,
+          shipment_direction: "to_customer",
+          shipping_status: "paid",
+          charge_status: "paid",
+          charge_attempted_at: now.toISOString(),
+          charge_failure_reason: null,
+          label_status: "needed",
+          stripe_payment_intent_id: paymentIntentIdForStarter || null,
+          stripe_checkout_session_id: checkoutSessionIdForStarter || null,
+        },
+      ])
+      .select("*")
+      .single();
 
-      if (shipmentError) {
-        return { status: 500, body: { error: `Could not create starter shipment: ${shipmentError.message}` } };
-      }
-
-      const shipmentBoxRows = shipmentStack.map((box: { id: string }, index: number) => ({
-        shipment_id: createdShipment.id,
-        box_id: box.id,
-        user_id: userId,
-        stack_position: index + 1,
-      }));
-
-      const { error: shipmentBoxesError } = await supabase
-        .from("shipment_boxes")
-        .insert(shipmentBoxRows);
-
-      if (shipmentBoxesError) {
-        return {
-          status: 500,
-          body: { error: `Could not link starter shipment boxes: ${shipmentBoxesError.message}` },
-        };
-      }
-
-      allStarterShipmentIds.push(String(createdShipment.id));
+    if (shipmentError) {
+      return { status: 500, body: { error: `Could not create starter shipment: ${shipmentError.message}` } };
     }
+
+    const shipmentBoxRows = shipmentStack.map((box: { id: string }, index: number) => ({
+      shipment_id: createdShipment.id,
+      box_id: box.id,
+      user_id: userId,
+      stack_position: index + 1,
+    }));
+
+    const { error: shipmentBoxesError } = await supabase
+      .from("shipment_boxes")
+      .insert(shipmentBoxRows);
+
+    if (shipmentBoxesError) {
+      return {
+        status: 500,
+        body: { error: `Could not link starter shipment boxes: ${shipmentBoxesError.message}` },
+      };
+    }
+
+    allStarterShipmentIds.push(String(createdShipment.id));
 
     totalCreatedBoxes += boxesForStarterShipments.length;
     totalCreatedSubscriptions += createdSubscriptions.length;

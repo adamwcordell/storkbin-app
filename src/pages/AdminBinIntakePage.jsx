@@ -16,7 +16,7 @@ import {
   isStarterKitShipmentRow,
   kitBinsReadyForLabelMatch,
 } from "../utils/warehouseBinWorkflow";
-import { fetchShipmentKitBoxIds, runWarehouseLabelMatch } from "../utils/warehouseLabelMatch";
+import { resolveOutboundShipmentForLabelMatch, runWarehouseLabelMatch } from "../utils/warehouseLabelMatch";
 import {
   canPickForSendToCustomer,
   getWarehouseWorkflow,
@@ -103,8 +103,23 @@ export default function AdminBinIntakePage({ appData }) {
 
     if (isStarterKitShipmentRow(resolvedBox, asn) && resolvedBox.latest_shipment_id) {
       try {
-        const ids = await fetchShipmentKitBoxIds(resolvedBox.latest_shipment_id);
-        setKitBoxIds(ids.length ? ids : [canonicalId]);
+        const resolved = await resolveOutboundShipmentForLabelMatch(
+          canonicalId,
+          resolvedBox.latest_shipment_id,
+        );
+        setKitBoxIds(resolved.kitBoxIds.length ? resolved.kitBoxIds : [canonicalId]);
+        if (resolved.shipmentId || resolved.trackingNumber) {
+          setBox({
+            ...resolvedBox,
+            latest_shipment_id: resolved.shipmentId || resolvedBox.latest_shipment_id,
+            latest_tracking_number:
+              resolved.trackingNumber || resolvedBox.latest_tracking_number || null,
+            latest_shipping_status:
+              resolved.trackingNumber && !resolvedBox.latest_shipping_status
+                ? "label_created"
+                : resolvedBox.latest_shipping_status,
+          });
+        }
       } catch {
         setKitBoxIds([canonicalId]);
       }

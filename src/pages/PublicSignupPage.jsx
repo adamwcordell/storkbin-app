@@ -205,7 +205,9 @@ function PublicSignupPage() {
       const sessionUser = data.user;
       const session = data.session;
 
-      if (sessionUser && session) {
+      // Supabase returns a session when "Confirm email" is off — treat as ready.
+      // When confirmations are on, session is null until the email link is opened.
+      if (sessionUser && session && sessionUser.email_confirmed_at) {
         const dest = scanRedirect
           ? `${window.location.origin}${scanRedirect}`
           : dashboardWithPlan;
@@ -241,6 +243,10 @@ function PublicSignupPage() {
         setMessage({ error: "", success: "Account ready — opening your dashboard…" });
         window.location.assign(dest);
         return;
+      }
+
+      if (sessionUser && session && !sessionUser.email_confirmed_at) {
+        await supabase.auth.signOut();
       }
 
       persistPlanForPostAuth(planFromHomepage, billingFromHomepage);

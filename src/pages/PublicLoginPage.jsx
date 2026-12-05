@@ -36,8 +36,18 @@ function PublicLoginPage() {
       setAuthBanner({ error: error.message || "Sign in failed.", success: "" });
       return;
     }
+    const signedInUser = data?.user;
+    if (signedInUser && !signedInUser.email_confirmed_at) {
+      await supabase.auth.signOut();
+      setAuthBanner({
+        error:
+          "Confirm your email before signing in. Open the link we sent, or sign up again to get a new confirmation email.",
+        success: "",
+      });
+      return;
+    }
     setAuthBanner({ error: "", success: "" });
-    if (data?.user) {
+    if (signedInUser) {
       const next = resolvePostLoginRedirect(searchParams.get("redirect"));
       if (next) {
         sessionStorage.setItem(POST_LOGIN_REDIRECT_KEY, next);
